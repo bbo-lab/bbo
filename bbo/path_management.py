@@ -23,7 +23,7 @@ def decode_path(path, exist_required=True, replace_dict=None, debug=False):
         if not isinstance(value, list):
             value = [value]
         for v in value:
-            decoded_path = Path(path.replace(key, v))
+            decoded_path = Path(_substitute(path, key, v))
             if decoded_path.expanduser().resolve().exists():  # resolve() necessary because .../[nonexisting folder]/../... is False
                 if debug:
                     print(f"Success: {value} - {decoded_path.expanduser().resolve().as_posix()} found.")
@@ -31,9 +31,20 @@ def decode_path(path, exist_required=True, replace_dict=None, debug=False):
             elif debug:
                 print(f"{value} - {decoded_path.expanduser().resolve().as_posix()} does not exist.")
         if not exist_required:
-            path = path.replace(key, value[0])
+            path = _substitute(path, key, value[0])
 
     return Path(path) if is_path else path
+
+
+def _substitute(path, key, value):
+    """Replace key by value in path; a bare Windows drive ("s:") keeps its root slash.
+
+    Replacement values have no trailing slash, but "s:" alone means the current folder of drive S,
+    so "{storage}" alone or followed by anything but "/" must decode to "s:/".
+    """
+    if re.fullmatch(r"[A-Za-z]:", value):
+        path = re.sub(re.escape(key) + "(?!/)", lambda match: value + "/", path)
+    return path.replace(key, value)
 
 
 def encode_path(path, replace_dict=None):
