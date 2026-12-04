@@ -146,24 +146,30 @@ Left out on purpose:
 - **`ArrayData`**: arrays, see above. `segment_starts=` marks joined recordings, `dff=` sets
   the default df/f0 settings, and `add_rois` adds ROIs.
 - **`richard.neuraldata.RichardData`** (`.bob2`, `.bob2.yml`, or an open `richard.Workspace`),
-  successor of MATLAB's `bob.Richarddata`. It lives in richard.
+  successor of MATLAB's `bob.Richarddata`. It lives in richard (0.8.0 or later).
   - Channels: the ends of the processing chains (`channels="leaves"`, as bob had one version
     of each channel) or every stage (`channels="all"`). Keys are richard's channel IDs and
     numbers are richard's channel numbers (detector numbers, otherwise positions from 0, as in
     `ws.select(channel=...)`).
-  - ROIs: a channel's stage and plane, as binary masks of the pixels whose centres lie inside
-    the outline (richard's sampling).
+  - ROIs: a channel's stage and plane. Outlines become binary masks of the pixels whose
+    centres lie inside them (richard's sampling); weighted ROIs keep their weights.
   - Traces:
     - `"mean"`: the saved ROI means, read from the frames where none are saved (new or edited ROIs, ROIs from elsewhere).
     - `"dff"`: calculated by richard's own filter, by default with the settings of the
-      channel's df/f0 track (the one `ws.dff` reads). For the workspace's ROIs, the values
+      channel's df/f0 track (`ws.dff_track()`, the one `ws.dff` reads). For the workspace's ROIs, the values
       equal `ws.dff`'s. Smoothing or deconvolution after df/f0 in richard is not applied:
       `"dff"` is df/f0 itself.
   - Events: the workspace's event tracks.
   - `scan_timing="raster"` gives bob's ROI times.
   - The workspace is read live. A workspace given as an object stays open on `close()`.
-  - `add_rois` adds binary ROIs as free shapes with exactly their pixels. Save the workspace to keep them; `ws.update_roi_means()` stores their means.
-  - Weighted ROIs raise `NotAvailableError` until richard has them (see the roadmap).
+  - `add_rois`:
+    - Binary ROIs become outlines with exactly their pixels, which bob2 can edit.
+    - Weighted ROIs keep their weights. richard stores them in the workspace's data files, and
+      their means are weighted means. They can't be edited or moved.
+    - richard keeps one ROI per neuron and stage, so an ROI is refused if its neuron already
+      has an ROI on the channel's stage ("Duplicate ROI identity"). The same happens for an ROI
+      ID that is already there.
+    - Save the workspace to keep them; `ws.update_roi_means()` stores their means.
 
 ## Writing a source
 
@@ -210,34 +216,39 @@ this mapping:
 | `EventTrack` `"spikes"` with `neuron_id` | `Units` (`spike_times`) with a `neuron_id` column, or ndx-events |
 | other `EventTrack`s | `AnnotationSeries` / ndx-events `EventsTable` |
 
-Weights are what makes this complete. richard's NWB importer reads masks but drops the
-weights ("an ROI is the set of its nonzero pixels"), so a round trip of factorisation or
-suite2p ROIs needs weighted ROIs in richard (see the roadmap).
+Weights are what makes this complete. richard has weighted ROIs since 0.8.0, but its NWB
+importer still reads masks without their weights ("an ROI is the set of its nonzero
+pixels"). A round trip of factorisation or suite2p ROIs needs it to keep them (see the
+roadmap).
 
 ## Roadmap
 
-1. **Weighted ROIs in richard.**
-   - An ROI gets optional weights: sparse rows, columns and weights in the data file, while the
-     YAML keeps its identity. Its geometry for display and selection is the outline of its
-     support (`richard.rois.mask_outline`).
-   - Moving the ROI keeps the weights. Redrawing its outline makes it binary.
-   - ROI means use weighted means. The track records `sampling: weighted`, and `pixel_count`
-     becomes the effective area.
-   - The GUI shows weights as a tinted overlay.
-   - The NWB importer keeps `pixel_mask`/`image_mask` weights, and an NWB export writes them.
-2. **`RichardData`** then converts weights in `_rois` and accepts weighted ROIs in `add_rois`.
-3. **richard uses `bbo.neuraldata.dff`** for its df/f0 filter instead of its own copy
-   (`gaussian`, `lower_tail_baseline`, the df/f0 step of `apply_values`), once richard requires
-   a bbo with `bbo.neuraldata`.
-4. **cascadenmf results in richard:**
-   - `cascadenmf.neuraldata.component_rois(result)` → `data.add_rois(...)` →
-     `ws.update_roi_means()`. Component ROIs have IDs derived from the result, so adding them
-     twice fails.
-   - Residual traces need a track type for ROI traces calculated elsewhere, with their provenance (result file, seed, options).
-     `RichardData` would offer them as a trace kind.
-5. **NWB:** an NWB source (h5py, as richard's importer, with weights; traces from
-   `RoiResponseSeries`) and a writer following the table above.
-6. **When needed:**
+Done in richard 0.8.0:
+- **Weighted ROIs.** An ROI's shape is an outline or a `RoiMask`.
+  - The weights are kept in data files (`rois/`, format 11).
+  - Their ROI means are weighted means.
+  - They can't be edited or moved. A crop copies them, shifted into its frames.
+  - bob2 shows them as a coloured overlay.
+- **`RichardData`** reads weighted ROIs and adds them (`add_rois`).
+- **ROI traces calculated elsewhere:** `ExternalRoiTraces` (`ws.add_roi_traces`), a track of
+  their own with their source. richard never takes them for ROI means or df/f0.
+- **`ws.dff_track()`** gives the df/f0 track `ws.dff` reads, and `RichardData` takes its settings
+  from there. OASIS output after df/f0 no longer counts as df/f0.
+- **cascadenmf results go into richard:** `component_rois(result)` → `data.add_rois(...)` →
+  `ws.update_roi_means()`. Component ROIs have IDs derived from the result, so adding them twice
+  fails.
+
+Next:
+1. **`RichardData` offers external ROI traces as trace kinds**, e.g. cascadenmf's residual
+   traces stored with `ws.add_roi_traces`. Today `trace_kinds()` is `("mean", "dff")`.
+2. **richard uses `bbo.neuraldata.dff`** for its df/f0 filter instead of its own copy
+   (`gaussian`, `lower_tail_baseline`, the df/f0 step of `apply_values`). richard 0.8.0
+   requires bbo 0.7.0, so it can. Save fixed outputs of richard's filter as test data first.
+3. **NWB:**
+   - richard's NWB importer keeps `pixel_mask`/`image_mask` weights.
+   - An NWB source (h5py, as richard's importer, with weights; traces from `RoiResponseSeries`)
+     and a writer following the table above.
+4. **When needed:**
    - Neuropil rings as derived ROIs.
    - Continuous signals and trials besides events.
    - Several recordings in one object.
@@ -246,5 +257,4 @@ suite2p ROIs needs weighted ROIs in richard (see the roadmap).
 
 `python -m pytest bbo/neuraldata/tests` in the bbo checkout. The tests folder is a package, so
 pytest imports this checkout's bbo even when an older bbo is installed. The `RichardData` tests
-are richard's `tests/test_neuraldata.py`; they are skipped while the installed bbo has no
-`bbo.neuraldata`.
+are richard's `tests/test_neuraldata.py`. richard 0.8.0 needs bbo 0.7.0 to import at all.
