@@ -22,7 +22,7 @@ setup(
         "Programming Language :: Python :: 3.9",
         "Programming Language :: Python :: 3.10",
     ],
-    packages=['bbo'],
+    packages=find_packages(include=["bbo", "bbo.*"]),
     include_package_data=True,
     install_requires=["pyyaml","numpy","scipy"],
 )
