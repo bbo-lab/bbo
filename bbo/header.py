@@ -120,8 +120,7 @@ def generator_info(generator):
 
     version = getattr(sys.modules.get(name), '__version__', None)
     if version is None:
-        packages_distributions = getattr(metadata, 'packages_distributions', dict)  # Python >= 3.10
-        for distribution in list(packages_distributions().get(name, ())) + [name]:
+        for distribution in list(metadata.packages_distributions().get(name, ())) + [name]:
             try:
                 version = metadata.version(distribution)
                 break
