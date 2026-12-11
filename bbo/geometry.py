@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import warnings
 from typing import Union
 
 import numpy as np
@@ -28,6 +29,105 @@ def best_fit_plane(points, axis=-1, tol=None, return_class="tuple") -> tuple | M
         case "tuple": return centroid, normal
         case "mirror": return Mirror(normal=normal, point_on_mirror=centroid)
         case _: raise Exception(f"Unknown return_class {return_class}")
+
+
+def as_floating(*arrays, dtype=None, xp=np):
+    """
+    Converts to arrays of `xp` that share one floating point dtype, without widening what is given.
+
+    The dtype is the one the inputs have: float32 stays float32 (an array module on a GPU should neither compute
+    in float64 nor convert between types unasked). Only if the inputs differ, the usual promotion of the array
+    module applies (float32 with float64 gives float64), and integer or boolean input becomes the float that this
+    promotion gives with float32. Arrays that already have the dtype are returned as they are, not copied.
+
+    Note that Python floats and lists of them become float64 in xp.asarray, as everywhere in numpy and cupy;
+    pass `dtype` to choose.
+
+    :param dtype: floating dtype to convert to, instead of the common dtype of the inputs
+    :return: list of arrays
+    """
+    arrays = [xp.asarray(a) for a in arrays]
+    if dtype is None:
+        dtype = xp.result_type(*[a.dtype for a in arrays])
+        if dtype.kind not in "fc":
+            dtype = xp.result_type(dtype, xp.float32)
+    return [a if a.dtype == dtype else a.astype(dtype) for a in arrays]
+
+
+def best_fit_line(points, axis=-1, return_class="tuple", dtype=None, xp=np) -> tuple | Line:
+    """
+    Least squares line through a set of points (counterpart of best_fit_plane).
+
+    :param points: array of points, vector components along `axis`; all other axes are flattened
+    :param return_class: "tuple": (centroid, unit direction, rms distance of the points from the line),
+        "line": Line(position=centroid, direction=unit direction)
+    :param dtype: floating dtype to compute in. Default: the dtype of the points (see as_floating)
+    :param xp: array module (numpy, cupy, ...). With return_class="line" the result is converted by Line.
+    """
+    points, = as_floating(points, dtype=dtype, xp=xp)
+    pts = xp.moveaxis(points, axis, -1)
+    flat = pts.reshape(-1, pts.shape[-1])
+    centroid = flat.mean(axis=0)
+    _, s, vh = xp.linalg.svd(flat - centroid, full_matrices=False)
+    direction = vh[0]
+
+    match return_class:
+        case "tuple": return centroid, direction, xp.sqrt(xp.sum(s[1:] ** 2) / flat.shape[0])
+        case "line": return Line(position=centroid, direction=direction, dtype=direction.dtype)
+        case _: raise Exception(f"Unknown return_class {return_class}")
+
+
+def closest_points_between_line_pairs(position_a, direction_a, position_b, direction_b, normalized=False,
+                                      dtype=None, xp=np):
+    """
+    Closest approach of two lines, a and b (3d or any other dimension), for any number of such pairs.
+
+    All arguments are (..., d) and are broadcast against each other: each element of the result belongs to one
+    pair of lines. For every line of one set against every line of another, add axes: position_a[:, None],
+    direction_a[:, None], position_b[None], direction_b[None]. Directions do not have to be normalized.
+
+    This is the two-line case of intersect, in closed form: the point that intersect returns for two lines is the
+    middle of the two points returned here, (point_a + point_b) / 2. Use intersect for the point where more than
+    two lines meet. Use this function for two lines if
+     * the points on the lines, their distance (the distance of the lines) or the positions along the lines
+       (e.g. to tell what is behind a camera) are needed, which intersect does not return,
+     * many pairs are computed: no linear system is solved (4 to 17 times faster for 12 x 12 to 100 x 100 pairs),
+       and the pairs do not have to be written out as an array (pairs, 2, d),
+     * the dtype is to be kept or another array module is used.
+    The two differ in what counts as parallel: here lines closer than about 1e-6 rad (see below), in intersect
+    closer than about 7e-6 rad (its determinant below 1e-10). Between these angles, and for nearly parallel lines
+    in general, the results differ or only this function returns a point.
+
+    :param normalized: True: the directions are unit vectors (not checked), their lengths are not computed. With
+        directions of other lengths the result is then wrong.
+    :param dtype: floating dtype to compute in. Default: the common dtype of the arguments (see as_floating)
+    :param xp: array module (numpy, cupy, ...)
+    :return: (point_a, point_b, t_a, t_b): the points position + t * direction on each line that are closest to the
+        other line, shapes (..., d), (..., d), (...), (...). Their distance is the distance of the lines, their
+        mean the "triangulated" point. Parallel lines give NaN: lines whose angle has a squared sine below 1e-12,
+        or below 16 times the machine precision of the dtype if that is larger (2e-6 for float32).
+    """
+    position_a, direction_a, position_b, direction_b = as_floating(position_a, direction_a, position_b, direction_b,
+                                                                   dtype=dtype, xp=xp)
+    w = position_a - position_b
+    ab = xp.sum(direction_a * direction_b, axis=-1)
+    aw = xp.sum(direction_a * w, axis=-1)
+    bw = xp.sum(direction_b * w, axis=-1)
+    tolerance = max(1e-12, 16 * float(np.finfo(ab.dtype).eps))
+    nan = xp.asarray(xp.nan, dtype=ab.dtype)
+    if normalized:
+        denominator = 1 - ab * ab
+        denominator = xp.where(denominator > tolerance, denominator, nan)
+        t_a = (ab * bw - aw) / denominator
+        t_b = (bw - ab * aw) / denominator
+    else:
+        aa = xp.sum(direction_a * direction_a, axis=-1)
+        bb = xp.sum(direction_b * direction_b, axis=-1)
+        denominator = aa * bb - ab * ab
+        denominator = xp.where(denominator > tolerance * aa * bb, denominator, nan)
+        t_a = (ab * bw - bb * aw) / denominator
+        t_b = (aa * bw - ab * aw) / denominator
+    return position_a + t_a[..., None] * direction_a, position_b + t_b[..., None] * direction_b, t_a, t_b
 
 
 def get_mirror_matrix(normal):
@@ -692,25 +792,11 @@ class RigidTransform(GeometricTransformation):
             weights:None|np.ndarray|list|dict=None,
             ignore_nans=False) -> tuple[RigidTransform, float]:
         """
-        Aligns two sets of points a and b using the Kabsch algorithm.
-        :param a:
-        :param b:
-        :param weights:
-        :return: RigidTransform object representing the rotation and translation that aligns b to a, ie RT(b) ≈ a.
+        Aligns two sets of points a and b using the Kabsch algorithm: align_points(..., keep_scale=True), see there.
+        :return: RigidTransform object representing the rotation and translation that aligns b to a, ie RT(b) ≈ a,
+            and the square root of the (weighted) sum of squared distances after alignment.
         """
-        if isinstance(a, dict) and isinstance(b, dict):
-            common_keys = a.keys() & b.keys()
-            a = np.asarray([a[k] for k in common_keys])
-            b = np.asarray([b[k] for k in common_keys])
-        if ignore_nans:
-            is_valid = ~(np.any(np.isnan(a), axis=-1) | np.any(np.isnan(b), axis=-1))
-            a = a[is_valid]
-            b = b[is_valid]
-            if weights is not None:
-                weights = np.asarray(weights)[is_valid]
-        amean, bmean = np.average(a, weights=weights, axis=0, keepdims=True), np.average(b, weights=weights, axis=0, keepdims=True)
-        rotation, rssd = Rotation.align_vectors(a - amean, b - bmean, weights=weights)
-        return RigidTransform(rotation=rotation, translation=amean[0] - rotation.apply(bmean[0])), rssd
+        return align_points(a, b, weights=weights, keep_scale=True, ignore_nans=ignore_nans, return_class="transform")
 
     @staticmethod
     def from_matrix(matrix):
@@ -1053,8 +1139,12 @@ def intersect(bases, vecs):
     else:
         bases = np.where(ray_ok[..., None], bases, 0)
         vecs = np.where(ray_ok[..., None], vecs, 0)
+        if vecs.dtype.kind != "f":  # integer directions: the division below writes into vecs
+            vecs = vecs.astype(float)
         vecs_norm = np.linalg.norm(vecs, axis=-1, keepdims=True)
-        vecs = np.divide(vecs, vecs_norm, where=vecs_norm > 0)
+        # vecs is the array made by np.where above, not the argument of the caller. Entries that are not divided
+        # (invalid lines) stay as they are: 0
+        vecs = np.divide(vecs, vecs_norm, where=vecs_norm > 0, out=vecs)
 
         valid_counts = np.count_nonzero(ray_ok, axis=-1, keepdims=True)
         identity = np.eye(vecs.shape[-1])[None, :, :]  # Shape (1, d, d)
@@ -1066,7 +1156,9 @@ def intersect(bases, vecs):
         Mbase_sum = np.sum(bases - proj, axis=1)
 
         intersections = np.full((M_sum.shape[0], vecs.shape[-1]), np.nan)
-        intersections[non_singular_mask] = np.linalg.solve(M_sum[non_singular_mask], Mbase_sum[non_singular_mask])
+        # One right hand side per matrix: numpy >= 2 takes a 2d second argument as a stack of matrices
+        intersections[non_singular_mask] = np.linalg.solve(M_sum[non_singular_mask],
+                                                           Mbase_sum[non_singular_mask][..., None])[..., 0]
         return intersections
 
 
@@ -1312,44 +1404,178 @@ class AffineTransformation(GeometricTransformation):
     def copy(self):
         return AffineTransformation(np.copy(self.mat))
 
-def align_points(a:dict|list|np.ndarray, b:dict|list|np.ndarray, weights=None, keep_scale:Union[bool, str]=True) -> (GeometricTransformation, float):
+def _to_numpy(array):
+    # Arrays of other array modules for the geometry classes, which are numpy (cupy: .get())
+    if isinstance(array, np.ndarray):
+        return array
+    return array.get() if hasattr(array, "get") else np.asarray(array)
+
+
+def align_points(a:dict|list|np.ndarray, b:dict|list|np.ndarray, weights=None, keep_scale:Union[bool, str]=True,
+                 ignore_nans=False, return_rssd=True, return_class="transform", dtype=None,
+                 xp=np) -> (GeometricTransformation, float):
+    """
+    Transformation that maps the points b onto the points a in the least squares sense (keep_scale=False: see
+    there). Point i of b belongs to point i of a.
+
+    One set of points, or any stack of sets that are aligned in one call (no Python loop). The stack axes of a, b
+    and weights are broadcast against each other: a of shape (n, d) or (1, n, d) with b of shape (m, n, d) aligns
+    each of the m sets of b to the one set of a. The number of points n has to be the same.
+
+    :param a: (n, d) target points, or (..., n, d) for a stack of point sets. Array, list, or dict; of two dicts
+        the points with common keys are used.
+    :param b: points to be transformed, as a
+    :param weights: optional non-negative weights of the points, (n,) or (..., n) (dict: by the keys of a and b)
+    :param keep_scale:
+        True: rotation and translation (Kabsch algorithm), a ≈ R b + t.
+        "uniform": rotation, translation and one scale factor, a ≈ s R b + t.
+        False (anything else): general affine transformation by linear least squares. Note that this one maps
+            a onto b (b ≈ M a + t), is returned with the residuals of numpy.linalg.lstsq instead of the rssd, and
+            is limited to one set of 3d points and numpy.
+    :param ignore_nans: points that are NaN in a or b do not count
+    :param return_rssd: also return the square root of the (weighted) sum of squared distances after alignment
+        (keep_scale="uniform": of the points scaled to equal size before the rotation is fitted). A float for one
+        set of points, an array (...) for a stack.
+    :param return_class:
+        "transform": RigidTransform for keep_scale=True (3d only, stacks (m, n, 3) give length m),
+            AffineTransformation otherwise. These classes hold numpy arrays.
+        "tuple": (linear part (..., d, d), translation (..., d)) as arrays of xp, without creating objects:
+            a ≈ b @ xp.swapaxes(linear, -1, -2) + translation[..., None, :]. The linear part is R, or s R.
+    :param dtype: floating dtype to compute in. Default: the dtype of the points (see as_floating)
+    :param xp: array module (numpy, cupy, ...)
+    :return: transformation, or (transformation, rssd) with return_rssd
+
+    Warns if the rotation is not uniquely defined (e.g. all points on a line), as scipy's Rotation.align_vectors.
+    Point sets without any point of positive weight (no weight, or with ignore_nans no valid point) cannot be
+    aligned: their transformation and rssd are NaN, and a warning is given.
+    """
+    if return_class not in ("transform", "tuple"):
+        raise ValueError(f"Unknown return_class {return_class}")
     if isinstance(a, dict) and isinstance(b, dict):
-        common_keys = a.keys() & b.keys()
-        a = np.asarray([a[k] for k in common_keys])
-        b = np.asarray([b[k] for k in common_keys])
-    if keep_scale is True:
-        return RigidTransform.align_points(a, b, weights=weights)
-    elif keep_scale == "uniform":
-        amean = np.average(a, weights=weights, axis=0, keepdims=True)
-        bmean = np.average(b, weights=weights, axis=0, keepdims=True)
-        a0 = a - amean
-        b0 = b - bmean
-        bnorm = np.average(np.sum(b0 ** 2, axis=1), weights=weights)
-        prescale = np.sqrt(np.average(np.sum(a0 ** 2, axis=1), weights=weights) / bnorm)
-        rotation, rssd = Rotation.align_vectors(a0, b0 * prescale, weights=weights)
+        common_keys = list(a.keys() & b.keys())
+        if isinstance(weights, dict):
+            weights = [weights[k] for k in common_keys]
+        a = [a[k] for k in common_keys]
+        b = [b[k] for k in common_keys]
+    if keep_scale is not True and keep_scale != "uniform":
+        return _align_points_affine(a, b, weights, ignore_nans, return_rssd, return_class, xp)
 
-        b0r = rotation.apply(b0)
+    a, b = as_floating(a, b, dtype=dtype, xp=xp)
+    dim = a.shape[-1]
+    zero = xp.zeros((), dtype=a.dtype)
+    w = None
+    if weights is not None:
+        w, = as_floating(weights, dtype=a.dtype, xp=xp)
+        if bool(xp.any(w < 0)):
+            raise ValueError("`weights` may not contain negative values")
+    if ignore_nans:
+        # Weight 0 instead of removing the points, so that sets with different invalid points stay one stack
+        is_valid = ~(xp.any(xp.isnan(a), axis=-1) | xp.any(xp.isnan(b), axis=-1))
+        a = xp.where(is_valid[..., None], a, zero)
+        b = xp.where(is_valid[..., None], b, zero)
+        w = is_valid.astype(a.dtype) if w is None else xp.where(is_valid, w, zero)
 
-        num = np.average(np.sum(a0 * b0r, axis=1), weights=weights)
-        scale = num / bnorm
-
-        d = a.shape[1]
-        mat = np.eye(d + 1)
-        mat[:d, :d] = scale * rotation.as_matrix()
-        mat[:d, -1] = (amean[0] - scale * rotation.apply(bmean[0]))
-        return AffineTransformation(mat=mat), rssd
+    if w is None:
+        unusable = None
+        def average(values): return values.mean(axis=-1)
     else:
-        A = np.hstack([a, np.ones((a.shape[0], 1))])
-        if weights is not None:
-            W = np.diag(np.sqrt(weights))
-            A = W @ A
-            b = W @ b
+        total = xp.sum(w, axis=-1, keepdims=True)
+        unusable = total[..., 0] <= 0
+        w_normalized = w / xp.where(total > 0, total, 1 + zero)
+        def average(values): return xp.sum(w_normalized * values, axis=-1)
+    if w is None:
+        a_mean, b_mean = a.mean(axis=-2), b.mean(axis=-2)
+    else:
+        a_mean = xp.sum(w_normalized[..., None] * a, axis=-2)
+        b_mean = xp.sum(w_normalized[..., None] * b, axis=-2)
+    a0, b0 = a - a_mean[..., None, :], b - b_mean[..., None, :]
+    covariance = xp.swapaxes(b0 if w is None else w[..., None] * b0, -1, -2) @ a0
+    u, s, vh = xp.linalg.svd(covariance)
+    v = xp.swapaxes(vh, -1, -2)
+    ut = xp.swapaxes(u, -1, -2)
+    # No reflections: flip the direction of the smallest singular value where the determinant is negative
+    sign = 1 - 2 * (xp.linalg.det(v @ ut) < 0).astype(a.dtype)
+    flip = xp.concatenate([xp.ones(sign.shape + (dim - 1,), dtype=a.dtype), sign[..., None]], axis=-1)
+    rotation = (v * flip[..., None, :]) @ ut
+
+    if dim >= 3:
+        # The condition of scipy's Rotation.align_vectors; for float32 at the precision of the singular values
+        tolerance = 1e-16 if a.dtype == np.float64 else 8 * float(np.finfo(a.dtype).eps)
+        poorly_defined = s[..., -2] + s[..., -1] < tolerance * s[..., 0]
+        if unusable is not None:
+            poorly_defined = poorly_defined & ~unusable
+        if bool(xp.any(poorly_defined)):
+            warnings.warn("Optimal rotation is not uniquely or poorly defined for the given sets of points"
+                          + (f" ({int(xp.sum(poorly_defined))} of {poorly_defined.size} sets)."
+                             if poorly_defined.ndim else "."), stacklevel=2)
+
+    b0r = b0 @ xp.swapaxes(rotation, -1, -2)
+    if keep_scale is True:
+        linear = rotation
+        residual = a0 - b0r
+    else:
+        b_size = average(xp.sum(b0 * b0, axis=-1))
+        prescale = xp.sqrt(average(xp.sum(a0 * a0, axis=-1)) / b_size)
+        scale = average(xp.sum(a0 * b0r, axis=-1)) / b_size
+        linear = scale[..., None, None] * rotation
+        residual = a0 - prescale[..., None, None] * b0r
+    translation = a_mean - xp.einsum('...ij,...j->...i', linear, b_mean)
+    rssd = None
+    if return_rssd:
+        squared = xp.sum(residual * residual, axis=-1)
+        rssd = xp.sqrt(xp.sum(squared if w is None else w * squared, axis=-1))
+
+    if unusable is not None and bool(xp.any(unusable)):
+        warnings.warn("align_points: " + (f"{int(xp.sum(unusable))} of {unusable.size} point sets have"
+                                          if unusable.ndim else "The point set has")
+                      + " no point with a weight above 0; the result is NaN.", RuntimeWarning, stacklevel=2)
+        nan = xp.asarray(xp.nan, dtype=a.dtype)
+        linear = xp.where(unusable[..., None, None], nan, linear)
+        translation = xp.where(unusable[..., None], nan, translation)
+        if return_rssd:
+            rssd = xp.where(unusable, nan, rssd)
+
+    if return_class == "transform":
+        linear, translation = _to_numpy(linear), _to_numpy(translation)
+        if keep_scale is True:
+            if dim != 3 or linear.ndim > 3:
+                raise ValueError(f"RigidTransform is for 3d points and at most one stack axis, got points of shape "
+                                 f"{a.shape}. Use return_class='tuple'.")
+            if np.any(np.isnan(linear)):
+                transformation = RigidTransform(rotation=rot_from_nanmatrix(linear), translation=translation)
+            else:
+                transformation = RigidTransform(rotation=Rotation.from_matrix(linear), translation=translation)
         else:
-            b = b
-        X, residuals, rank, s = np.linalg.lstsq(A, b, rcond=None)
-        mat = np.eye(4)
-        mat[0:3, 0:4] = X.T
-        return AffineTransformation(mat=mat), residuals
+            transformation = AffineTransformation(np.concatenate([linear, translation[..., None]], axis=-1))
+        if return_rssd and rssd.ndim == 0:
+            rssd = float(rssd)
+    else:
+        transformation = (linear, translation)
+    return (transformation, rssd) if return_rssd else transformation
+
+
+def _align_points_affine(a, b, weights, ignore_nans, return_rssd, return_class, xp):
+    # keep_scale=False of align_points
+    if xp is not np:
+        raise NotImplementedError("align_points(keep_scale=False) is implemented for numpy only")
+    a, b = np.asarray(a), np.asarray(b)
+    if a.ndim != 2:
+        raise NotImplementedError("align_points(keep_scale=False) is implemented for one set of points only")
+    if ignore_nans:
+        is_valid = ~(np.any(np.isnan(a), axis=-1) | np.any(np.isnan(b), axis=-1))
+        a, b = a[is_valid], b[is_valid]
+        if weights is not None:
+            weights = np.asarray(weights)[is_valid]
+    A = np.hstack([a, np.ones((a.shape[0], 1))])
+    if weights is not None:
+        W = np.diag(np.sqrt(weights))
+        A = W @ A
+        b = W @ b
+    X, residuals, rank, s = np.linalg.lstsq(A, b, rcond=None)
+    mat = np.eye(4)
+    mat[0:3, 0:4] = X.T
+    transformation = AffineTransformation(mat=mat) if return_class == "transform" else (mat[:3, :3], mat[:3, 3])
+    return (transformation, residuals) if return_rssd else transformation
 
 
 class Reflection(GeometricTransformation):
