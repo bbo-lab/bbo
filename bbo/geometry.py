@@ -1415,8 +1415,8 @@ def align_points(a:dict|list|np.ndarray, b:dict|list|np.ndarray, weights=None, k
                  ignore_nans=False, return_rssd=True, return_class="transform", dtype=None,
                  xp=np) -> (GeometricTransformation, float):
     """
-    Transformation that maps the points b onto the points a in the least squares sense (keep_scale=False: see
-    there). Point i of b belongs to point i of a.
+    Transformation that maps the points b onto the points a in the least squares sense, in the direction of
+    scipy's Rotation.align_vectors(a, b). Point i of b belongs to point i of a.
 
     One set of points, or any stack of sets that are aligned in one call (no Python loop). The stack axes of a, b
     and weights are broadcast against each other: a of shape (n, d) or (1, n, d) with b of shape (m, n, d) aligns
@@ -1429,21 +1429,22 @@ def align_points(a:dict|list|np.ndarray, b:dict|list|np.ndarray, weights=None, k
     :param keep_scale:
         True: rotation and translation (Kabsch algorithm), a ≈ R b + t.
         "uniform": rotation, translation and one scale factor, a ≈ s R b + t.
-        False (anything else): general affine transformation by linear least squares. Note that this one maps
-            a onto b (b ≈ M a + t), is returned with the residuals of numpy.linalg.lstsq instead of the rssd, and
-            is limited to one set of 3d points and numpy.
+        False (anything else): general affine transformation by linear least squares, a ≈ M b + t.
     :param ignore_nans: points that are NaN in a or b do not count
-    :param return_rssd: also return the square root of the (weighted) sum of squared distances after alignment
-        (keep_scale="uniform": of the points scaled to equal size before the rotation is fitted). A float for one
-        set of points, an array (...) for a stack.
+    :param return_rssd: also return the square root of the (weighted) sum of squared distances between a and the
+        transformed b, for every keep_scale. A float for one set of points, an array (...) for a stack.
     :param return_class:
         "transform": RigidTransform for keep_scale=True (3d only, stacks (m, n, 3) give length m),
             AffineTransformation otherwise. These classes hold numpy arrays.
         "tuple": (linear part (..., d, d), translation (..., d)) as arrays of xp, without creating objects:
-            a ≈ b @ xp.swapaxes(linear, -1, -2) + translation[..., None, :]. The linear part is R, or s R.
+            a ≈ b @ xp.swapaxes(linear, -1, -2) + translation[..., None, :]. The linear part is R, s R, or M.
     :param dtype: floating dtype to compute in. Default: the dtype of the points (see as_floating)
     :param xp: array module (numpy, cupy, ...)
     :return: transformation, or (transformation, rssd) with return_rssd
+
+    Up to bbo 0.8.0, keep_scale=False mapped a onto b and returned the residuals of numpy.linalg.lstsq (per
+    coordinate, squared) instead of the rssd, and the rssd of keep_scale="uniform" was that of points scaled to
+    equal size before the rotation was fitted, not that of the returned transformation.
 
     Warns if the rotation is not uniquely defined (e.g. all points on a line), as scipy's Rotation.align_vectors.
     Point sets without any point of positive weight (no weight, or with ignore_nans no valid point) cannot be
@@ -1457,8 +1458,7 @@ def align_points(a:dict|list|np.ndarray, b:dict|list|np.ndarray, weights=None, k
             weights = [weights[k] for k in common_keys]
         a = [a[k] for k in common_keys]
         b = [b[k] for k in common_keys]
-    if keep_scale is not True and keep_scale != "uniform":
-        return _align_points_affine(a, b, weights, ignore_nans, return_rssd, return_class, xp)
+    affine = keep_scale is not True and keep_scale != "uniform"
 
     a, b = as_floating(a, b, dtype=dtype, xp=xp)
     dim = a.shape[-1]
@@ -1489,36 +1489,35 @@ def align_points(a:dict|list|np.ndarray, b:dict|list|np.ndarray, weights=None, k
         a_mean = xp.sum(w_normalized[..., None] * a, axis=-2)
         b_mean = xp.sum(w_normalized[..., None] * b, axis=-2)
     a0, b0 = a - a_mean[..., None, :], b - b_mean[..., None, :]
-    covariance = xp.swapaxes(b0 if w is None else w[..., None] * b0, -1, -2) @ a0
-    u, s, vh = xp.linalg.svd(covariance)
-    v = xp.swapaxes(vh, -1, -2)
-    ut = xp.swapaxes(u, -1, -2)
-    # No reflections: flip the direction of the smallest singular value where the determinant is negative
-    sign = 1 - 2 * (xp.linalg.det(v @ ut) < 0).astype(a.dtype)
-    flip = xp.concatenate([xp.ones(sign.shape + (dim - 1,), dtype=a.dtype), sign[..., None]], axis=-1)
-    rotation = (v * flip[..., None, :]) @ ut
-
-    if dim >= 3:
-        # The condition of scipy's Rotation.align_vectors; for float32 at the precision of the singular values
-        tolerance = 1e-16 if a.dtype == np.float64 else 8 * float(np.finfo(a.dtype).eps)
-        poorly_defined = s[..., -2] + s[..., -1] < tolerance * s[..., 0]
-        if unusable is not None:
-            poorly_defined = poorly_defined & ~unusable
-        if bool(xp.any(poorly_defined)):
-            warnings.warn("Optimal rotation is not uniquely or poorly defined for the given sets of points"
-                          + (f" ({int(xp.sum(poorly_defined))} of {poorly_defined.size} sets)."
-                             if poorly_defined.ndim else "."), stacklevel=2)
-
-    b0r = b0 @ xp.swapaxes(rotation, -1, -2)
-    if keep_scale is True:
-        linear = rotation
-        residual = a0 - b0r
+    weighted_b0 = b0 if w is None else w[..., None] * b0
+    if affine:
+        # Linear least squares for the linear part: a0 ≈ b0 @ linear.T. With points that do not span the space
+        # (e.g. all in a plane), the pseudo inverse gives the solution of smallest norm.
+        linear = (xp.swapaxes(a0, -1, -2) @ weighted_b0) @ xp.linalg.pinv(xp.swapaxes(b0, -1, -2) @ weighted_b0)
     else:
-        b_size = average(xp.sum(b0 * b0, axis=-1))
-        prescale = xp.sqrt(average(xp.sum(a0 * a0, axis=-1)) / b_size)
-        scale = average(xp.sum(a0 * b0r, axis=-1)) / b_size
-        linear = scale[..., None, None] * rotation
-        residual = a0 - prescale[..., None, None] * b0r
+        u, s, vh = xp.linalg.svd(xp.swapaxes(weighted_b0, -1, -2) @ a0)
+        v = xp.swapaxes(vh, -1, -2)
+        ut = xp.swapaxes(u, -1, -2)
+        # No reflections: flip the direction of the smallest singular value where the determinant is negative
+        sign = 1 - 2 * (xp.linalg.det(v @ ut) < 0).astype(a.dtype)
+        flip = xp.concatenate([xp.ones(sign.shape + (dim - 1,), dtype=a.dtype), sign[..., None]], axis=-1)
+        linear = (v * flip[..., None, :]) @ ut
+
+        if dim >= 3:
+            # The condition of scipy's Rotation.align_vectors; for float32 at the precision of the singular values
+            tolerance = 1e-16 if a.dtype == np.float64 else 8 * float(np.finfo(a.dtype).eps)
+            poorly_defined = s[..., -2] + s[..., -1] < tolerance * s[..., 0]
+            if unusable is not None:
+                poorly_defined = poorly_defined & ~unusable
+            if bool(xp.any(poorly_defined)):
+                warnings.warn("Optimal rotation is not uniquely or poorly defined for the given sets of points"
+                              + (f" ({int(xp.sum(poorly_defined))} of {poorly_defined.size} sets)."
+                                 if poorly_defined.ndim else "."), stacklevel=2)
+        if keep_scale == "uniform":
+            scale = (average(xp.sum(a0 * (b0 @ xp.swapaxes(linear, -1, -2)), axis=-1))
+                     / average(xp.sum(b0 * b0, axis=-1)))
+            linear = scale[..., None, None] * linear
+    residual = a0 - b0 @ xp.swapaxes(linear, -1, -2)
     translation = a_mean - xp.einsum('...ij,...j->...i', linear, b_mean)
     rssd = None
     if return_rssd:
@@ -1552,30 +1551,6 @@ def align_points(a:dict|list|np.ndarray, b:dict|list|np.ndarray, weights=None, k
     else:
         transformation = (linear, translation)
     return (transformation, rssd) if return_rssd else transformation
-
-
-def _align_points_affine(a, b, weights, ignore_nans, return_rssd, return_class, xp):
-    # keep_scale=False of align_points
-    if xp is not np:
-        raise NotImplementedError("align_points(keep_scale=False) is implemented for numpy only")
-    a, b = np.asarray(a), np.asarray(b)
-    if a.ndim != 2:
-        raise NotImplementedError("align_points(keep_scale=False) is implemented for one set of points only")
-    if ignore_nans:
-        is_valid = ~(np.any(np.isnan(a), axis=-1) | np.any(np.isnan(b), axis=-1))
-        a, b = a[is_valid], b[is_valid]
-        if weights is not None:
-            weights = np.asarray(weights)[is_valid]
-    A = np.hstack([a, np.ones((a.shape[0], 1))])
-    if weights is not None:
-        W = np.diag(np.sqrt(weights))
-        A = W @ A
-        b = W @ b
-    X, residuals, rank, s = np.linalg.lstsq(A, b, rcond=None)
-    mat = np.eye(4)
-    mat[0:3, 0:4] = X.T
-    transformation = AffineTransformation(mat=mat) if return_class == "transform" else (mat[:3, :3], mat[:3, 3])
-    return (transformation, residuals) if return_rssd else transformation
 
 
 class Reflection(GeometricTransformation):

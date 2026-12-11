@@ -462,7 +462,7 @@ class TestPointSetFunctions(unittest.TestCase):
 
     @staticmethod
     def align_points_affine_original(a, b, weights=None):
-        """geometry.align_points(..., keep_scale=False) as on main."""
+        """geometry.align_points(..., keep_scale=False) as on main: maps a onto b, returns the lstsq residuals."""
         A = np.hstack([a, np.ones((a.shape[0], 1))])
         if weights is not None:
             W = np.diag(np.sqrt(weights))
@@ -473,22 +473,70 @@ class TestPointSetFunctions(unittest.TestCase):
         mat[0:3, 0:4] = X.T
         return mat, residuals
 
-    def test_align_points_affine_is_unchanged(self):
+    def test_align_points_affine(self):
         rng = np.random.default_rng(9)
-        a = rng.normal(size=(9, 3))
-        b = a @ rng.normal(size=(3, 3)) + rng.normal(size=3) + 0.05 * rng.normal(size=a.shape)
+        b = rng.normal(size=(9, 3))
+        a = b @ rng.normal(size=(3, 3)) + rng.normal(size=3) + 0.05 * rng.normal(size=b.shape)
         weights = rng.uniform(0.5, 2, size=9)
         for w in (None, weights):
-            trafo, residuals = geometry.align_points(a, b, weights=w, keep_scale=False)
-            ref_mat, ref_residuals = self.align_points_affine_original(a, b, w)
+            trafo, rssd = geometry.align_points(a, b, weights=w, keep_scale=False)
             self.assertIsInstance(trafo, geometry.AffineTransformation)
-            np.testing.assert_array_equal(trafo.as_matrix(), ref_mat)
-            np.testing.assert_array_equal(residuals, ref_residuals)
-        np.testing.assert_allclose(trafo.apply(a), b, atol=0.3)  # this mode maps a onto b
+            self.assertIsInstance(rssd, float)
+            # b onto a, as Rotation.align_vectors(a, b) and the other values of keep_scale
+            np.testing.assert_allclose(trafo.apply(b), a, atol=0.3)
+            # the least squares solution of main with exchanged arguments; rssd from its squared residuals
+            ref_mat, ref_residuals = self.align_points_affine_original(b, a, w)
+            np.testing.assert_allclose(trafo.as_matrix(), ref_mat, atol=1e-10)
+            np.testing.assert_allclose(rssd, np.sqrt(np.sum(ref_residuals)), atol=1e-10)
+            residual = a - trafo.apply(b)
+            np.testing.assert_allclose(rssd, np.sqrt(np.sum((1 if w is None else w) * np.sum(residual ** 2, axis=1))),
+                                       atol=1e-12)
         linear, translation = geometry.align_points(a, b, weights=weights, keep_scale=False, return_rssd=False,
                                                     return_class="tuple")
-        np.testing.assert_array_equal(linear, ref_mat[:3, :3])
-        np.testing.assert_array_equal(translation, ref_mat[:3, 3])
+        np.testing.assert_allclose(linear, ref_mat[:3, :3], atol=1e-10)
+        np.testing.assert_allclose(translation, ref_mat[:3, 3], atol=1e-10)
+        # stacks, float32, and 2d
+        b_stack = rng.normal(size=(4, 9, 3))
+        a_stack = b_stack @ rng.normal(size=(4, 3, 3)) + rng.normal(size=(4, 1, 3))
+        trafo, rssd = geometry.align_points(a_stack, b_stack, keep_scale=False)
+        self.assertEqual((trafo.as_matrix().shape, rssd.shape), ((4, 4, 4), (4,)))
+        np.testing.assert_allclose(rssd, 0, atol=1e-6)
+        for i in range(4):
+            np.testing.assert_allclose(trafo[i].apply(b_stack[i]), a_stack[i], atol=1e-9)
+        (linear, translation), rssd = self.align_arrays(a_stack.astype(np.float32), b_stack.astype(np.float32),
+                                                        keep_scale=False)
+        self.assertEqual([x.dtype for x in (linear, translation, rssd)], [np.float32] * 3)
+        b_2d = rng.normal(size=(6, 2))
+        shear = np.array([[1.0, 0.5], [0.0, 2.0]])
+        trafo, rssd = geometry.align_points(b_2d @ shear.T + [1, 2], b_2d, keep_scale=False)
+        np.testing.assert_allclose(trafo.as_matrix(), [[1, 0.5, 1], [0, 2, 2], [0, 0, 1]], atol=1e-12)
+        # points in a plane do not define the transformation perpendicular to it: no error, the points are mapped
+        flat = rng.normal(size=(7, 3)) * [1, 1, 0]
+        trafo, rssd = geometry.align_points(flat + 1, flat, keep_scale=False)
+        np.testing.assert_allclose(trafo.apply(flat), flat + 1, atol=1e-9)
+
+    def test_align_points_direction_and_rssd(self):
+        # every keep_scale maps b onto a, and its rssd is that of the returned transformation
+        rng = np.random.default_rng(12)
+        b = rng.normal(size=(8, 3))
+        rot = R.random(random_state=rng)
+        a = rot.apply(b) + [1, 2, 3]
+        for keep_scale in (True, "uniform", False):
+            trafo, rssd = geometry.align_points(a, b, keep_scale=keep_scale)
+            np.testing.assert_allclose(trafo.apply(b), a, atol=1e-9)
+            np.testing.assert_allclose(trafo.as_matrix()[..., :3, :3], rot.as_matrix(), atol=1e-9)
+            np.testing.assert_allclose(rssd, 0, atol=1e-6)
+        a_noisy = 1.3 * a + 0.1 * rng.normal(size=a.shape)
+        weights = rng.uniform(0.5, 2, size=8)
+        previous = np.inf
+        for keep_scale in (True, "uniform", False):  # more freedom, smaller distance
+            for w in (None, weights):
+                trafo, rssd = geometry.align_points(a_noisy, b, weights=w, keep_scale=keep_scale)
+                residual = a_noisy - trafo.apply(b)
+                np.testing.assert_allclose(
+                    rssd, np.sqrt(np.sum((1 if w is None else w) * np.sum(residual ** 2, axis=1))), atol=1e-12)
+            self.assertLess(rssd, previous)
+            previous = rssd
 
     def test_align_points_uniform_scale_stack(self):
         rng = np.random.default_rng(10)
@@ -560,18 +608,21 @@ class TestPointSetFunctions(unittest.TestCase):
 
     @staticmethod
     def align_points_uniform_scipy(a, b, weights=None):
-        """geometry.align_points(..., keep_scale="uniform") as it was before it used align_points_stack."""
+        """The transformation of geometry.align_points(..., keep_scale="uniform") as on main (scipy's
+        Rotation.align_vectors), with the rssd of this transformation. (main returned the rssd of align_vectors,
+        i.e. of b scaled by `prescale` instead of the fitted `scale`.)"""
         amean = np.average(a, weights=weights, axis=0, keepdims=True)
         bmean = np.average(b, weights=weights, axis=0, keepdims=True)
         a0, b0 = a - amean, b - bmean
         bnorm = np.average(np.sum(b0 ** 2, axis=1), weights=weights)
         prescale = np.sqrt(np.average(np.sum(a0 ** 2, axis=1), weights=weights) / bnorm)
-        rotation, rssd = R.align_vectors(a0, b0 * prescale, weights=weights)
+        rotation, _ = R.align_vectors(a0, b0 * prescale, weights=weights)
         scale = np.average(np.sum(a0 * rotation.apply(b0), axis=1), weights=weights) / bnorm
         mat = np.eye(4)
         mat[:3, :3] = scale * rotation.as_matrix()
         mat[:3, -1] = amean[0] - scale * rotation.apply(bmean[0])
-        return mat, rssd
+        squared = np.sum((a - (b @ mat[:3, :3].T + mat[:3, -1])) ** 2, axis=1)
+        return mat, np.sqrt(np.sum(squared if weights is None else weights * squared))
 
     def test_align_points_uniform_scale(self):
         rng = np.random.default_rng(6)

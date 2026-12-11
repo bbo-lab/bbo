@@ -1,11 +1,13 @@
 # bbo.geometry: changes for review (branch `geometry-extensions`)
 
-The branch is one commit on `main` and touches `bbo/geometry.py`, `bbo/test_geometry.py` and this document. It
+The branch is two commits on `main` (the second one turns `keep_scale=False` around, see 2.1) and touches `bbo/geometry.py`, `bbo/test_geometry.py` and this document. It
 came out of restructuring multitrackpy (LED head stage tracker), where `bbo.geometry` was checked for functions
 that multitrackpy and calibcamlib had written a second time.
 
 Rule for the branch: **a call that works on `main` returns the same thing.** The exceptions are listed in
-section 3 and are small (a dtype, a warning, one exception that became NaN).
+section 3. Two of them are deliberate corrections, made on request so that every mode of `align_points` behaves
+like scipy's `Rotation.align_vectors(a, b)`: the direction and second return value of `keep_scale=False`, and
+the rssd of `keep_scale="uniform"`. The others are small (a dtype, a warning, one exception that became NaN).
 
 ## 1. What is in the branch
 
@@ -22,7 +24,7 @@ Section 4 lists what is asked of the maintainer, section 5 what changed since th
 reviewed, section 6 who uses the functions, section 7 observations on existing code that were **not** acted on.
 
 Tests: `python -m unittest discover -s bbo -t . -p "test_geometry.py"`; the new ones are the class
-`TestPointSetFunctions` (11 tests). In the environment used (Python 3.12, numpy 2.5.2, scipy 1.17.1) two existing
+`TestPointSetFunctions` (12 tests). In the environment used (Python 3.12, numpy 2.5.2, scipy 1.17.1) two existing
 tests fail, on `main` as well: `test_constructor` and `test_flip_quaternions` (observations 1 and 2).
 
 All functions were run with numpy only. cupy 14.2 is installed here, but the machine has no CUDA device. Checked
@@ -42,6 +44,16 @@ now: one SVD over all point sets, written with `xp`. `Rotation.align_vectors` of
 module any more. `RigidTransform.align_points(a, b, weights, ignore_nans)` calls this function with
 `keep_scale=True`.
 
+Every `keep_scale` maps **b onto a**, as `Rotation.align_vectors(a, b)`, and returns as second value the rssd
+of the returned transformation (root of the weighted sum of squared distances between `a` and the transformed
+`b`):
+
+| `keep_scale` | transformation | on `main` |
+|---|---|---|
+| `True` | `a ≈ R b + t` | the same |
+| `"uniform"` | `a ≈ s R b + t` | same transformation; rssd of `b` scaled to the size of `a` before the rotation fit, not by `s` |
+| `False` | `a ≈ M b + t` | `b ≈ M a + t`, with the residuals of `numpy.linalg.lstsq` instead of the rssd |
+
 New:
 
  * **Stacks.** `a` and `b` are `(..., n, d)`; all point sets are aligned in one call. The stack axes of `a`,
@@ -51,7 +63,9 @@ New:
    callers that go on with matrix products. The default `"transform"` returns the geometry classes:
    `RigidTransform` for `keep_scale=True`, `AffineTransformation` otherwise.
  * **`return_rssd=False`** returns the transformation alone.
- * **`keep_scale="uniform"`** also for stacks, with weights, in any dimension.
+ * **`keep_scale="uniform"` and `False`** also for stacks, with weights, in any dimension, with `dtype` and
+   `xp`. `False` is computed from the same centred points as the others (linear part
+   `(a0ᵀ W b0) pinv(b0ᵀ W b0)`) instead of `numpy.linalg.lstsq`.
  * **`ignore_nans`** for every `keep_scale` (was only in `RigidTransform.align_points`). Invalid points get the
    weight 0 instead of being removed, so that every set of a stack may have other invalid points.
  * **Input:** lists, and `weights` as a dictionary with the keys of the points (the type hint had it).
@@ -63,7 +77,6 @@ Limits:
    Other input raises `ValueError` and names `return_class="tuple"`.
  * The geometry classes hold numpy arrays. Results of another array module are converted for them (`.get()` of
    cupy; not run).
- * `keep_scale=False` is the code of `main`, moved into `_align_points_affine`: one set of 3d points, numpy.
 
 Run time (numpy 2.5, scipy 1.17):
 
@@ -163,9 +176,18 @@ parallel lines; integer, float32 and float64 input, with the arrays of the calle
 
 Only `align_points` and `RigidTransform.align_points` are concerned.
 
- * **Results** agree with `main` within 1e-12 for `keep_scale=True` and `"uniform"`: with and without weights,
-   dictionaries, `ignore_nans`. The tests compare with copies of the code of `main`. `keep_scale=False` returns
-   identical arrays.
+ * **`keep_scale=False` is turned around** (correction, see 2.1). It returns the transformation from b to a
+   where `main` returned the one from a to b, and one number, the rssd, where `main` returned the array of
+   squared residuals per coordinate of `numpy.linalg.lstsq` (empty for 4 or fewer points). A caller that relied
+   on the old direction has to exchange `a` and `b`: the result then agrees with `main` within 1e-10, and the
+   rssd is the root of the sum of the old residuals (test `test_align_points_affine`). Callers of
+   `keep_scale=False` outside calibcamlib and multitrackpy were not searched for; these two pass their tests.
+ * **The rssd of `keep_scale="uniform"`** is that of the returned transformation (correction, see 2.1). The
+   transformation itself is unchanged. The number differs little where the fit is good: 0.190082 instead of
+   0.190086 for 9 points with 2 % noise, 2.0997 instead of 2.1054 with 20 % noise.
+ * **Results** agree with `main` within 1e-12 for `keep_scale=True` and for the transformation of
+   `"uniform"`: with and without weights, dictionaries, `ignore_nans`. The tests compare with copies of the
+   code of `main`.
  * **Rotation not uniquely defined** (e.g. all points on a line): a warning as from `Rotation.align_vectors`,
    with its condition (`s[1] + s[2] < 1e-16 * s[0]` for the singular values) and its text; for a stack with the
    number of sets concerned. For float32 the limit is 8 machine precisions.
@@ -182,9 +204,10 @@ Only `align_points` and `RigidTransform.align_points` are concerned.
 1. **Point sets without a weighted point: NaN and a warning, or an exception?** NaN was chosen so that one empty
    set of a stack (a frame without valid points) does not stop the others. For a single set this replaces an
    exception of `main` by a warning. Changing it to an exception is a few lines.
-2. **`keep_scale=False` maps a onto b**, while `True` and `"uniform"` map b onto a; and its second return value
-   is the residuals of `numpy.linalg.lstsq`, not an rssd. This is the behaviour of `main`; it is kept and now
-   stated in the docstring. Whether it should be turned around is not for this branch.
+2. **`keep_scale=False` and the rssd of `"uniform"` were changed** to match `Rotation.align_vectors`, as
+   decided after the first version of this document (sections 2.1 and 3). To confirm: that existing callers of
+   `keep_scale=False` may break is accepted, and whether the change needs more than the note in the docstring
+   (a new major or minor version, an entry in a changelog).
 3. **A single point, or points that are all equal,** have no defined rotation, but give no warning: the
    condition of scipy is a strict `<`, and it was kept as it is.
 4. **The name `closest_points_between_line_pairs`** and its relation to `intersect`. `intersect` could call it
@@ -206,6 +229,8 @@ align_points_stack". Answers to that review, and what came after:
    It allocates nothing and keeps the dtype.
  * `closest_points_between_lines` was renamed to `closest_points_between_line_pairs`, got `normalized`, and is
    documented as the two-line case of `intersect`.
+ * `keep_scale=False` maps b onto a and returns an rssd, and the rssd of `keep_scale="uniform"` is that of the
+   returned transformation (second commit of the branch; sections 2.1 and 3).
  * An earlier version of this document said that one alignment call per point set is "about 1000 times" slower
    than the stacked one. Measured with scipy 1.17 it is 25 times (2.1).
 
