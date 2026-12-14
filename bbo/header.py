@@ -9,7 +9,13 @@ from importlib import metadata
 from bbo import path_management
 
 
-header_version = "0.1"
+# Header of a file that is made from other files: "# key: value" comment lines at its beginning.
+#   dep-file_NAME: file that the result depends on. Encoded with path_management, or "./name" for a file in the same
+#     folder as the file that carries the header (since 0.2), so that results that refer to each other can be moved
+#     together.
+#   dep-hash_NAME / dep-size_NAME / dep-mtime_NAME: sha256 / bytes / modification time of that file.
+# 0.2: relative dependencies ("./name").
+header_version = "0.2"
 
 # Entries that tell which program wrote a file, see generator_info()
 GENERATOR = "generator"
@@ -18,11 +24,41 @@ GENERATOR_COMMIT = "generator_commit"
 MODIFIED = "+modified"
 
 
-def check_header(file, recursive=None):
-    return check_dep_header(file, recursive)
+def check_header(file, recursive=None, search_next_to_file=True):
+    return check_dep_header(file, recursive, search_next_to_file)
 
 
-def check_dep_header(file, recursive=None):
+def find_dependency(file, dep_file, dep_hash=None, search_next_to_file=True):
+    """Where a dependency of `file` is on this computer. dep_file: its dep-file entry. Returns None if it is not found.
+
+    Entries of the form "./name" refer to the folder of `file`. A dependency that is not at its recorded place is
+    also looked for next to `file`, under the same name (search_next_to_file): files are often moved or copied
+    together. Such a file is only accepted if it has the recorded sha256 hash, so it needs dep_hash.
+    """
+    folder = os.path.dirname(os.path.abspath(file))
+    path = str(path_management.decode_path(dep_file, relative_to=folder))
+    if os.path.isfile(path):
+        return path
+    if path_management.is_relative(dep_file) and os.path.isfile(dep_file):
+        return str(dep_file)  # headers written without path management: relative to the working directory
+    if search_next_to_file and dep_hash is not None:
+        candidate = os.path.join(folder, os.path.basename(path.replace("\\", "/")))
+        if os.path.isfile(candidate) and calculate_sha256(candidate) == dep_hash:
+            return candidate
+    return None
+
+
+def check_dep_header(file, recursive=None, search_next_to_file=True):
+    """Checks that the files that `file` was made from are still the same (hash, size or modification time, whatever
+    its header records). Returns True, or raises:
+
+        MissingDependencyError: a dependency is not found. Nothing is known about it.
+        DependencyError: a dependency has changed (MissingDependencyError is a DependencyError, too).
+        NoDependencyHeaderError: the file has no header.
+
+    recursive: also check the dependencies of the dependencies (True, or the number of levels).
+    search_next_to_file: see find_dependency.
+    """
     # Recursive may be bool or an integer to
     if recursive is None:
         recursive = False
@@ -45,9 +81,9 @@ def check_dep_header(file, recursive=None):
     for key in dep_headers:
         if "file" not in dep_headers[key]:
             raise DependencyError(f"Dependency {key}: header has no dep-file_{key} entry", file)
-        dep_file = path_management.decode_path(dep_headers[key]["file"])
-        if not os.path.isfile(dep_file):
-            raise DependencyError(f"Dependency {key}: {dep_file} does not exist", file)
+        dep_file = find_dependency(file, dep_headers[key]["file"], dep_headers[key].get("hash"), search_next_to_file)
+        if dep_file is None:
+            raise MissingDependencyError(f"Dependency {key}: {dep_headers[key]['file']} does not exist", file)
 
         if 'size' in dep_headers[key]:
             dep_size = dep_headers[key]['size']
@@ -70,9 +106,9 @@ def check_dep_header(file, recursive=None):
 
         try:
             if recursive is True:
-                check_dep_header(dep_file, recursive=True)
+                check_dep_header(dep_file, recursive=True, search_next_to_file=search_next_to_file)
             elif isinstance(recursive, int) and recursive > 0:
-                check_dep_header(dep_file, recursive=recursive - 1)
+                check_dep_header(dep_file, recursive=recursive - 1, search_next_to_file=search_next_to_file)
         except NoDependencyHeaderError:
             pass
 
@@ -190,13 +226,15 @@ def check_generator(file, header_dict=None):
     return not messages
 
 
-def make_header(dep_dict=None, do_path_management=True, info=None, size_dep_dict=None, generator=None):
+def make_header(dep_dict=None, do_path_management=True, info=None, size_dep_dict=None, generator=None,
+                relative_to=None):
     header_dict = make_header_dict(dep_dict=dep_dict, do_path_management=do_path_management, info=info,
-                                   size_dep_dict=size_dep_dict, generator=generator)
+                                   size_dep_dict=size_dep_dict, generator=generator, relative_to=relative_to)
     return format_header(header_dict)
 
 
-def make_header_dict(dep_dict=None, do_path_management=True, info=None, size_dep_dict=None, generator=None):
+def make_header_dict(dep_dict=None, do_path_management=True, info=None, size_dep_dict=None, generator=None,
+                     relative_to=None):
     """Header entries for a file that is made from other files.
 
     dep_dict: name -> file that the result depends on; recorded with path and sha256 hash.
@@ -204,6 +242,9 @@ def make_header_dict(dep_dict=None, do_path_management=True, info=None, size_dep
     generator: name of the Python package that writes the file (or the package itself). Recorded with its version
         and, if run from a git checkout, its commit; see generator_info().
     info: further entries. Keys must not start with "dep-", and neither keys nor values may contain line breaks.
+    relative_to: folder that the file with this header is written to. Dependencies in the same folder are then
+        recorded as "./name", so that the files can be moved together (and the header does not depend on where
+        they are). Needs do_path_management.
     """
     if dep_dict is None:
         dep_dict = {}
@@ -216,20 +257,21 @@ def make_header_dict(dep_dict=None, do_path_management=True, info=None, size_dep
         if key.startswith('dep-') or ':' in key or '\n' in key or '\n' in value or not key.strip():
             raise ValueError(f"Invalid header entry {key!r}: {value!r}")
         header_dict[key] = value
-    header_dict.update(make_dep_header_dict(dep_dict, do_path_management=do_path_management))
+    header_dict.update(make_dep_header_dict(dep_dict, do_path_management=do_path_management,
+                                            relative_to=relative_to))
     if size_dep_dict:
         header_dict.update(make_dep_header_dict(size_dep_dict, do_path_management=do_path_management, hash=False,
-                                                size=True))
+                                                size=True, relative_to=relative_to))
     header_dict["header_version"] = header_version
 
     return header_dict
 
 
-def make_dep_header_dict(dep_dict, do_path_management=True, mtime=False, hash=True, size=False):
+def make_dep_header_dict(dep_dict, do_path_management=True, mtime=False, hash=True, size=False, relative_to=None):
     header = {}
     for key in dep_dict:
         if do_path_management:
-            dep_file = path_management.encode_path(dep_dict[key])
+            dep_file = path_management.encode_path(str(dep_dict[key]), relative_to=relative_to)
         else:
             dep_file = dep_dict[key]
 
@@ -263,6 +305,10 @@ class DependencyError(Exception):
 
 class NoDependencyHeaderError(DependencyError):
     pass
+
+
+class MissingDependencyError(DependencyError):
+    """A file that the result was made from is not found (as opposed to: is found, but has changed)."""
 
 
 class GeneratorMismatchWarning(UserWarning):

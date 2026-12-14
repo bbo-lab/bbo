@@ -1,12 +1,27 @@
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import yaml
 import sys
 import re
 
-def decode_path(path, exist_required=True, replace_dict=None, debug=False):
+def is_relative(path):
+    """True for a path that is neither absolute (on Linux or Windows) nor starts with a placeholder: one that
+    encode_path(..., relative_to=...) has written relative to the folder of the file it is stored in."""
+    path = str(path)
+    return not (path.startswith("{") or PurePosixPath(path).is_absolute() or PureWindowsPath(path).is_absolute())
+
+
+def decode_path(path, exist_required=True, replace_dict=None, debug=False, relative_to=None):
+    """Replaces the placeholders of an encoded path ("{storage}/...") by their values on this computer.
+
+    relative_to: folder that relative paths refer to, i.e. the folder of the file the path was read from (see
+    encode_path). Without it, relative paths are returned as they are.
+    """
     is_path = True if isinstance(path, Path) else False
     path = Path(path).as_posix()
+
+    if relative_to is not None and is_relative(path):
+        path = (Path(relative_to) / path).as_posix()
 
     if not "{" in path or not "}" in path:
         return Path(path) if is_path else path
@@ -47,13 +62,22 @@ def _substitute(path, key, value):
     return path.replace(key, value)
 
 
-def encode_path(path, replace_dict=None):
+def encode_path(path, replace_dict=None, relative_to=None):
+    """Replaces the parts of a path that differ between computers by placeholders ("{storage}/...").
+
+    relative_to: folder of the file that the encoded path will be stored in. A path directly in this folder is
+    encoded as "./name" instead: files that refer to each other this way can be moved together, to any place.
+    decode_path(..., relative_to=...) with the folder of the file at that time gives the path back.
+    """
+    is_path = True if isinstance(path, Path) else False
+    path = Path(path).expanduser().resolve()
+    if relative_to is not None and path.parent == Path(relative_to).expanduser().resolve():
+        return Path(path.name) if is_path else "./" + path.name
+    path = path.as_posix()
+
     if replace_dict is None:
         replace_dict = get_replace_dict(with_brackets=False, no_trailing_slash=True, return_list=True)
     replace_dict = {f"{{{k}}}": v for k, v in replace_dict.items()}
-
-    is_path = True if isinstance(path, Path) else False
-    path = Path(path).expanduser().resolve().as_posix()
 
     for key, value in replace_dict.items():
         if not isinstance(value, list):
@@ -99,7 +123,8 @@ def get_default_replace_dict():
     if sys.platform.startswith('linux'):
         for path in [
             "/media/smb/soma-fs.ad01.caesar.de/bbo/",
-            "/media/smb/soma.ad01.caesar.de/bbo/"
+            "/media/smb/soma.ad01.caesar.de/bbo/",
+            "/gpfs/soma_fs/bbo/",  # on the cluster
         ]:
             try:
                 if Path(path).is_dir():
