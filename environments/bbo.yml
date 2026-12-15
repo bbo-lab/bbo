@@ -29,5 +29,7 @@ dependencies:
       - scipy
       - filelock
       - decord
-      - opencv-python-headless  # conda version brings incompatible qt
+      # conda version brings incompatible qt. calibcam needs contrib (omnidir, legacy aruco functions), and OpenCV 5
+      # removed the latter. Do not install opencv-python(-headless) in addition, both write to the same cv2 folder
+      - opencv-contrib-python-headless<5
       # - cupy-cuda12x[ctk]  # Does not require CUDA Toolkit, with CUDA, remove ctk
