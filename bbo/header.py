@@ -24,8 +24,8 @@ GENERATOR_COMMIT = "generator_commit"
 MODIFIED = "+modified"
 
 
-def check_header(file, recursive=None, search_next_to_file=True):
-    return check_dep_header(file, recursive, search_next_to_file)
+def check_header(file, recursive=None, search_next_to_file=True, missing='raise'):
+    return check_dep_header(file, recursive, search_next_to_file, missing)
 
 
 def find_dependency(file, dep_file, dep_hash=None, search_next_to_file=True):
@@ -48,7 +48,7 @@ def find_dependency(file, dep_file, dep_hash=None, search_next_to_file=True):
     return None
 
 
-def check_dep_header(file, recursive=None, search_next_to_file=True):
+def check_dep_header(file, recursive=None, search_next_to_file=True, missing='raise'):
     """Checks that the files that `file` was made from are still the same (hash, size or modification time, whatever
     its header records). Returns True, or raises:
 
@@ -58,7 +58,11 @@ def check_dep_header(file, recursive=None, search_next_to_file=True):
 
     recursive: also check the dependencies of the dependencies (True, or the number of levels).
     search_next_to_file: see find_dependency.
+    missing: 'raise', or 'warn': dependencies that are not found only give a MissingDependencyWarning each, e.g. if
+        large files are not kept with the results. All others are still checked, and one that has changed is an error.
     """
+    if missing not in ('raise', 'warn'):
+        raise ValueError(f"missing has to be 'raise' or 'warn', not {missing!r}")
     # Recursive may be bool or an integer to
     if recursive is None:
         recursive = False
@@ -83,7 +87,11 @@ def check_dep_header(file, recursive=None, search_next_to_file=True):
             raise DependencyError(f"Dependency {key}: header has no dep-file_{key} entry", file)
         dep_file = find_dependency(file, dep_headers[key]["file"], dep_headers[key].get("hash"), search_next_to_file)
         if dep_file is None:
-            raise MissingDependencyError(f"Dependency {key}: {dep_headers[key]['file']} does not exist", file)
+            text = f"Dependency {key}: {dep_headers[key]['file']} does not exist"
+            if missing == 'raise':
+                raise MissingDependencyError(text, file)
+            warnings.warn(f"{file}: {text}", MissingDependencyWarning, stacklevel=2)
+            continue
 
         if 'size' in dep_headers[key]:
             dep_size = dep_headers[key]['size']
@@ -106,9 +114,10 @@ def check_dep_header(file, recursive=None, search_next_to_file=True):
 
         try:
             if recursive is True:
-                check_dep_header(dep_file, recursive=True, search_next_to_file=search_next_to_file)
+                check_dep_header(dep_file, recursive=True, search_next_to_file=search_next_to_file, missing=missing)
             elif isinstance(recursive, int) and recursive > 0:
-                check_dep_header(dep_file, recursive=recursive - 1, search_next_to_file=search_next_to_file)
+                check_dep_header(dep_file, recursive=recursive - 1, search_next_to_file=search_next_to_file,
+                                 missing=missing)
         except NoDependencyHeaderError:
             pass
 
@@ -309,6 +318,10 @@ class NoDependencyHeaderError(DependencyError):
 
 class MissingDependencyError(DependencyError):
     """A file that the result was made from is not found (as opposed to: is found, but has changed)."""
+
+
+class MissingDependencyWarning(UserWarning):
+    """In place of a MissingDependencyError, see check_dep_header(missing='warn')."""
 
 
 class GeneratorMismatchWarning(UserWarning):
