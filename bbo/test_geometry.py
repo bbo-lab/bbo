@@ -124,6 +124,59 @@ class TestRigidTransformation(unittest.TestCase):
             )
 
 
+class TestSmoothGaussian(unittest.TestCase):
+    def setUp(self):
+        rng = np.random.default_rng(1)
+        self.times = np.cumsum(rng.uniform(0.005, 0.015, size=300))  # not equidistant
+        self.positions = np.cumsum(rng.normal(size=(300, 3)), axis=0)
+        self.rotations = R.from_rotvec(np.cumsum(rng.normal(scale=0.1, size=(300, 3)), axis=0))
+
+    def test_same_as_smooth(self):
+        """With a window that is large enough, where smooth() has no missing samples"""
+        new = geometry.smooth_gaussian(self.positions, self.times, 0.02, truncate=10)
+        np.testing.assert_allclose(new, geometry.smooth(self.positions, self.times, 0.02, 600), atol=1e-9)
+        new = geometry.smooth_gaussian(self.rotations, self.times, 0.02, truncate=10)
+        old = geometry.smooth(self.rotations, self.times, 0.02, 600)
+        np.testing.assert_allclose((new * old.inv()).magnitude(), 0, atol=1e-6)
+
+    def test_constant_turn(self):
+        times = np.arange(200) * 10000  # us, as integers
+        angles = 1e-5 * times
+        rot = geometry.smooth_gaussian(R.from_rotvec(angles[:, np.newaxis] * (0, 0, 1)), times, 20000)
+        expected = R.from_rotvec(angles[:, np.newaxis] * (0, 0, 1))
+        np.testing.assert_allclose((rot * expected.inv()).magnitude()[10:-10], 0, atol=1e-6)
+        assert (rot * expected.inv()).magnitude()[0] > 1e-3  # one-sided at the ends
+
+    def test_missing(self):
+        missing = np.zeros(300, dtype=bool)
+        missing[[0, 100, 101, 102, 200]] = True
+        positions = np.where(missing[:, np.newaxis], np.nan, self.positions)
+        quats = np.where(missing[:, np.newaxis], np.nan, self.rotations.as_quat())
+        trafo = geometry.smooth_gaussian(
+            geometry.RigidTransform(rotation=geometry.from_quat_rot(quats), translation=positions), self.times, 0.02)
+        np.testing.assert_array_equal(np.isnan(trafo.translation).any(axis=1), missing)
+        np.testing.assert_array_equal(geometry.isnan_rot(trafo.rotation), missing)
+        # The same as if they had never been there
+        there = geometry.smooth_gaussian(self.positions[~missing], self.times[~missing], 0.02)
+        np.testing.assert_allclose(trafo.translation[~missing], there)
+        there = geometry.smooth_gaussian(self.rotations[~missing], self.times[~missing], 0.02)
+        np.testing.assert_allclose((trafo.rotation[~missing] * there.inv()).magnitude(), 0, atol=1e-6)
+        # Elements are missing on their own
+        positions = self.positions.copy()
+        positions[50, 1] = np.nan
+        np.testing.assert_array_equal(np.isnan(geometry.smooth_gaussian(positions, self.times, 0.02)),
+                                      np.isnan(positions))
+
+    def test_input(self):
+        assert geometry.smooth_gaussian(self.positions, self.times, 0) is self.positions
+        kept = self.positions.copy()
+        geometry.smooth_gaussian(self.positions, self.times, 0.02)
+        np.testing.assert_array_equal(self.positions, kept)
+        for times, sigma in ((self.times[::-1], 0.02), (self.times[:-1], 0.02), (self.times, -1)):
+            with self.assertRaises(ValueError):
+                geometry.smooth_gaussian(self.positions, times, sigma)
+
+
 class TestAffineTransformation(unittest.TestCase):
     def test_concatenation(self):
         rng = np.random.default_rng(1)

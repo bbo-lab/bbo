@@ -443,6 +443,63 @@ def smooth(data:Rotation|np.ndarray|RigidTransform,
     return result
 
 
+# TODO: combine with smooth() (and smoothrot()): smooth() has its window in samples, and treats missing samples
+#  differently for rotations (filled) and arrays (their neighbors get lost, too)
+def smooth_gaussian(data:Rotation|np.ndarray|RigidTransform,
+                    times:np.ndarray,
+                    sigma:None|float,
+                    truncate:float=4.0) -> Rotation|np.ndarray|RigidTransform:
+    """
+    Smooths samples with a Gaussian in time: each one becomes the weighted mean of those around it. Rotations are
+    averaged as rotations (as Rotation.mean()), not by component.
+
+    Missing samples (NaN) stay missing, and have no influence on others. Next to them and at both ends, the mean is taken
+    from what is there, so it is shifted towards that side if the data move.
+    :param data: n samples. Arrays have the shape (n, ...), NaN is treated for each element on its own
+    :param times: (n,) strictly increasing, not necessarily equidistant
+    :param sigma: Standard deviation of the Gaussian, in the unit of times. None or 0: no smoothing
+    :param truncate: Samples further away than this many sigma are not used
+    """
+    if sigma is None or sigma == 0:
+        return data
+    if isinstance(data, RigidTransform):
+        rotation, translation = data.rotation, data.translation
+        return RigidTransform(
+            rotation=rotation if rotation.single else smooth_gaussian(rotation, times, sigma, truncate),
+            translation=translation if translation.ndim < 2 else smooth_gaussian(translation, times, sigma, truncate))
+    if isinstance(data, Rotation):
+        # The mean rotation is the main axis of the quaternions, for which q and -q are the same
+        quats = data.as_quat()
+        axes = smooth_gaussian(quats[:, :, np.newaxis] * quats[:, np.newaxis, :], times, sigma, truncate)
+        valid = ~np.any(np.isnan(axes), axis=(1, 2))
+        result = get_nan_rot(len(quats))
+        if np.any(valid):
+            result[valid] = Rotation.from_quat(np.linalg.eigh(axes[valid])[1][..., -1])
+        return result
+
+    data, times = np.asarray(data, dtype=float), np.asarray(times)
+    if times.shape != data.shape[:1]:
+        raise ValueError(f"Need one time per sample, got times {times.shape} for data {data.shape}")
+    if not np.all(np.diff(times) > 0):
+        raise ValueError("Times have to be strictly increasing")
+    if sigma < 0:
+        raise ValueError(f"sigma must not be negative, got {sigma}")
+    valid = ~np.isnan(data)
+    values = np.where(valid, data, 0)
+    result, sum_weights = values.copy(), valid.astype(float)
+    for shift in range(1, len(data)):
+        distance = (times[shift:] - times[:-shift]) / sigma
+        if np.min(distance) > truncate:
+            break
+        weights = np.where(distance <= truncate, np.exp(-0.5 * np.square(distance)), 0)
+        weights = weights.reshape(-1, *(1,) * (data.ndim - 1))
+        result[:-shift] += weights * values[shift:]
+        result[shift:] += weights * values[:-shift]
+        sum_weights[:-shift] += weights * valid[shift:]
+        sum_weights[shift:] += weights * valid[:-shift]
+    return np.divide(result, sum_weights, out=np.full(data.shape, np.nan), where=valid)
+
+
 def equidist2cart(vec, cart="xyz", equidist="rxy", invertaxis="", degrees=False):
     """
     Converts equidistant to cartesian coordinates
