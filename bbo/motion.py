@@ -224,6 +224,81 @@ class Transformation:
                 R[known] = smooth[known].as_matrix()
         return Transformation(self.source, self.target, R, t, self.times, self.unit, self.values)
 
+    # Derivatives. All are central differences over the samples before and after each one, (x[i+1] - x[i-1]) /
+    # (times[i+1] - times[i-1]): NaN at both ends and next to samples that are not known. Each smooth is the sigma of a
+    # Gaussian in the unit of the times, for what is differentiated in this step (not for the samples that at() or
+    # translation return). time_unit: the unit of the times, for rates per second; without it they are per unit of the times.
+    def velocity(self, smooth=None, time_unit=None):
+        """Of the origin of the source in the target: (n, 3), in unit per time."""
+        times = self._sample_times()
+        t = np.where(self.valid[:, np.newaxis], self.t, np.nan)
+        return _differences(geometry.smooth_gaussian(t, times, smooth), times, time_unit)
+
+    def acceleration(self, smooth=None, smooth_velocity=None, time_unit=None):
+        """Of the origin of the source in the target: (n, 3). smooth is for the velocity that is differentiated,
+        smooth_velocity as in velocity()."""
+        times = self._sample_times()
+        return _differences(geometry.smooth_gaussian(self.velocity(smooth_velocity, time_unit), times, smooth), times, time_unit)
+
+    def angular_velocity(self, smooth=None, time_unit=None, in_target=False):
+        """How the source turns in the target: (n, 3) in rad per time, along the axis of the turn (right hand rule).
+        As vector of the source: its components are the rates around the own axes, e.g. of roll, pitch and yaw. With
+        in_target as vector of the target."""
+        times = self._sample_times()
+        rotation = geometry.smooth_gaussian(self.rotation, times, smooth)
+        known = ~geometry.isnan_rot(rotation)
+        R = np.full(self.R.shape, np.nan)
+        if np.any(known):
+            R[known] = rotation[known].as_matrix()
+        turn = np.full((len(times), 3), np.nan)
+        both = np.zeros(len(times), dtype=bool)
+        both[1:-1] = known[2:] & known[:-2] & known[1:-1]
+        after, before = np.flatnonzero(both) + 1, np.flatnonzero(both) - 1
+        turn[both] = Rotation.from_matrix(R[after] @ np.swapaxes(R[before], -1, -2)).as_rotvec()
+        turn[both] /= (times[after] - times[before])[:, np.newaxis]
+        turn *= _per_second(time_unit)
+        return turn if in_target else np.einsum('nji,nj->ni', R, turn)
+
+    def angular_acceleration(self, smooth=None, smooth_velocity=None, time_unit=None, in_target=False):
+        """Of the source in the target: (n, 3) in rad per time squared. smooth is for the angular velocity that is
+        differentiated, smooth_velocity as in angular_velocity()."""
+        times = self._sample_times()
+        velocity = geometry.smooth_gaussian(self.angular_velocity(smooth_velocity, time_unit, in_target=True), times, smooth)
+        found = _differences(velocity, times, time_unit)
+        return found if in_target else np.einsum('nji,nj->ni', self.R, found)
+
+    def _sample_times(self):
+        if not self.dynamic:
+            raise ValueError(f"{self} is fixed: it has no derivatives")
+        _check_increasing(self.times, self)
+        return self.times.astype(float)
+
+
+def _per_second(time_unit):
+    """By what a rate per time_unit is multiplied to be per second. 1 without a unit."""
+    return 1.0 if time_unit is None else 1 / float(units.convert(1.0, time_unit, 's'))
+
+
+def _differences(values, times, time_unit=None):
+    """Central differences of (n, ...) values over time: NaN at both ends and next to NaN."""
+    found = np.full(values.shape, np.nan)
+    if len(times) > 2:
+        found[1:-1] = (values[2:] - values[:-2]) / (times[2:] - times[:-2]).reshape((-1,) + (1,) * (values.ndim - 1))
+    found[np.isnan(values)] = np.nan  # nothing for a sample that is not known itself
+    return found * _per_second(time_unit)
+
+
+def interpolate(values, times, wanted, max_gap=None):
+    """(n, ...) values over time at other times, linearly, as Transformation.at: NaN before the first and after the last
+    time, and next to NaN unless max_gap bridges it."""
+    values, wanted = np.asarray(values, dtype=float), np.asarray(wanted, dtype=float)
+    flat = values.reshape(len(values), -1)
+    found = np.full((len(wanted), flat.shape[1]), np.nan)
+    exact, k, between, i, j, f = _neighbours(times, np.all(np.isfinite(flat), axis=1), wanted, max_gap)
+    found[exact] = flat[k]
+    found[between] = flat[i] + f[:, np.newaxis] * (flat[j] - flat[i])
+    return found.reshape((len(wanted),) + values.shape[1:])
+
 
 class Points:
     """Named points in a coordinate system, e.g. the LEDs of a head stage or the corners of an arena. Attributes:
@@ -415,6 +490,15 @@ class Route:
 
     def __repr__(self):
         return f"<Route {' -> '.join(self.systems)}>"
+
+    def sample_times(self):
+        """The times at which the source was measured: those of the samples of the first step of the way, from the source,
+        that changes with time. Derivatives are best taken there. Empty for a fixed way."""
+        for _, _, pieces in self.steps:
+            found = [piece.transformation.times[piece.covers(piece.transformation.times)] for piece, _ in pieces if piece.dynamic]
+            if found:
+                return np.unique(np.concatenate(found))
+        return np.zeros(0)
 
     def at(self, times=None, max_gap=None):
         """The Transformation source -> target at these times, NaN where a step is not known. Without times: at the default

@@ -3,7 +3,7 @@ import unittest
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from bbo.motion import Graph, Points, Transformation
+from bbo.motion import Graph, Points, Transformation, interpolate
 
 
 def turn(degrees, axis='z'):
@@ -85,6 +85,41 @@ class TestTransformation(unittest.TestCase):
         self.assertIs(self.moving.smoothed(), self.moving)
         only = self.moving.smoothed(rotation=10)
         np.testing.assert_allclose(only.t[[0, 1, 3, 4]], self.moving.t[[0, 1, 3, 4]])
+
+    def test_derivatives(self):
+        times = np.arange(0, 210, 10)  # ms
+        s = times / 1000
+        # 2 cm/s² along x and 3 cm/s along y, turning around z of the target with 4 rad/s²; z is the y axis of the source
+        t = np.stack((s ** 2, 3 * s, np.zeros(len(s))), axis=1)
+        R = turn(np.degrees(2 * s ** 2)) @ turn(90, 'x')
+        moving = Transformation('head', 'world', R, t, times, 'cm')
+        inner = slice(2, -2)
+        np.testing.assert_allclose(moving.velocity(time_unit='ms')[inner], np.stack((2 * s, 3 + 0 * s, 0 * s), axis=1)[inner])
+        np.testing.assert_allclose(moving.velocity()[1], [0.00002, 0.003, 0], atol=1e-12)  # per ms
+        np.testing.assert_allclose(moving.acceleration(time_unit='ms')[inner], [[2, 0, 0]] * 17, atol=1e-9)
+        np.testing.assert_allclose(moving.angular_velocity(time_unit='ms', in_target=True)[inner],
+                                   np.outer(4 * s, [0, 0, 1])[inner], atol=1e-9)
+        np.testing.assert_allclose(moving.angular_velocity(time_unit='ms')[inner], np.outer(4 * s, [0, 1, 0])[inner], atol=1e-9)
+        np.testing.assert_allclose(moving.angular_acceleration(time_unit='ms', in_target=True)[inner], [[0, 0, 4]] * 17, atol=1e-9)
+        np.testing.assert_allclose(moving.angular_acceleration(time_unit='ms')[inner], [[0, 4, 0]] * 17, atol=1e-9)
+        # At other times, and the samples of a way
+        np.testing.assert_allclose(interpolate(moving.velocity(), times, [15, 500])[:, 1], [0.003, np.nan])
+        graph = Graph()
+        graph.add(moving)
+        graph.add(self.fixed)
+        self.assertEqual(graph.transformation('world', 'head').sample_times().tolist(), times.tolist())
+        self.assertEqual(len(graph.transformation('world', 'camera').sample_times()), 0)
+        # NaN at the ends, one more for each step, and next to what is not known
+        self.assertEqual(np.isfinite(moving.velocity()[:, 0]).tolist(), [False] + [True] * 19 + [False])
+        self.assertEqual(np.isfinite(moving.angular_acceleration()[:, 2]).tolist(), [False] * 2 + [True] * 17 + [False] * 2)
+        self.assertEqual(np.isfinite(self.moving.velocity()[:, 0]).tolist(), [False] * 5)
+        self.assertEqual(np.isfinite(self.moving.angular_velocity()[:, 2]).tolist(), [False] * 5)
+        # Smoothing is for what is differentiated: noise gets smaller, a constant velocity stays
+        noisy = Transformation('head', 'world', None, t + np.random.default_rng(1).normal(0, 0.01, t.shape), times, 'cm')
+        error = [np.nanstd(noisy.velocity(sigma, 'ms')[4:-4, 1] - 3) for sigma in (None, 20)]
+        self.assertTrue(error[1] < error[0] / 2 and abs(np.nanmean(noisy.velocity(20, 'ms')[4:-4, 1]) - 3) < 0.1)
+        with self.assertRaisesRegex(ValueError, 'is fixed'):
+            self.fixed.velocity()
 
     def test_points(self):
         coords = np.zeros((3, 2, 3))
