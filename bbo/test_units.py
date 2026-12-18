@@ -20,6 +20,8 @@ class TestUnits(unittest.TestCase):
         assert units.to_us(0.0000014, 's') == 1
         unix = 1789000000123456  # exact, also where a float would not be
         assert units.to_us(np.array([unix * 5 + 1]), 'us')[0] == unix * 5 + 1
+        assert units.to_us(np.array([unix * 1000 + 499, unix * 1000 + 500, -1500]), 'ns').tolist() == [unix, unix + 1, -1]
+        assert units.to_us([1499.0, 2500.5], 'ns').tolist() == [1, 3] and units.convert(1, 'us', 'ns') == 1000
         # Frame times are rounded each on its own: the error does not add up
         frames = np.arange(10 ** 6)
         assert np.max(np.abs(units.to_us(frames, 'frames', fps=60) - frames / 60 * 1e6)) <= 0.5 + 1e-3

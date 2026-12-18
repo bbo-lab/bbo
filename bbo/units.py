@@ -12,8 +12,8 @@ from fractions import Fraction
 import numpy as np
 
 FRAMES = 'frames'
-# How many of the first unit of its kind each one is. As fractions, such that whole numbers stay exact
-TIME = {'us': Fraction(1), 'ms': Fraction(1000), 's': Fraction(10 ** 6), 'min': Fraction(60 * 10 ** 6),
+# How many of one unit of its kind (us, um, rad) each one is. As fractions, such that whole numbers stay exact
+TIME = {'ns': Fraction(1, 1000), 'us': Fraction(1), 'ms': Fraction(1000), 's': Fraction(10 ** 6), 'min': Fraction(60 * 10 ** 6),
         'h': Fraction(3600 * 10 ** 6)}
 LENGTH = {'um': Fraction(1), 'mm': Fraction(1000), 'cm': Fraction(10 ** 4), 'm': Fraction(10 ** 6)}
 ANGLE = {'rad': Fraction(1), 'deg': Fraction(np.pi) / 180}
@@ -60,6 +60,8 @@ def to_us(times, unit, fps=None):
     times, by = np.asarray(times), factor(unit, 'us', fps)
     if np.issubdtype(times.dtype, np.integer) and by.denominator == 1:
         return times.astype(np.int64) * by.numerator
+    if np.issubdtype(times.dtype, np.integer) and by.numerator == 1:  # ns: exact, also for times since 1970
+        return (times.astype(np.int64) + by.denominator // 2) // by.denominator
     times = convert(times, unit, 'us', fps)
     if not np.all(np.isfinite(times)):
         raise ValueError("There are times that are not numbers")
