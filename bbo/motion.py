@@ -86,10 +86,13 @@ class Transformation:
     R, t                fixed: (3, 3) and (3,). Dynamic: (n, 3, 3) and (n, 3), NaN where it is not known
     times               (n,), None for a fixed one. They have to increase for at() and smoothed()
     unit                of t, None if it is not known
+    values              name -> (n,): what else was measured with each sample, e.g. the radius of the pupil with the
+                        rotation of an eye. They stay with it through at(), inv() and on a way with others
     """
 
-    def __init__(self, source, target, R=None, t=None, times=None, unit=None):
+    def __init__(self, source, target, R=None, t=None, times=None, unit=None, values=None):
         self.source, self.target, self.unit = source, target, unit
+        self.values = {name: np.asarray(value, dtype=float) for name, value in (values or {}).items()}
         self.times = None if times is None else np.asarray(times)
         _check_times(self.times, f"{source} -> {target}")
         shape = () if times is None else (len(self.times),)
@@ -127,7 +130,8 @@ class Transformation:
     def inv(self):
         """target -> source"""
         Rt = np.swapaxes(self.R, -1, -2)
-        return Transformation(self.target, self.source, Rt, -np.einsum('...ij,...j->...i', Rt, self.t), self.times, self.unit)
+        return Transformation(self.target, self.source, Rt, -np.einsum('...ij,...j->...i', Rt, self.t), self.times, self.unit,
+                              self.values)
 
     def in_unit(self, unit):
         """With t in another unit of length."""
@@ -135,7 +139,8 @@ class Transformation:
             return self
         if self.unit is None:
             raise ValueError(f"{self}: its unit is not known")
-        return Transformation(self.source, self.target, self.R, units.convert(self.t, self.unit, unit), self.times, unit)
+        return Transformation(self.source, self.target, self.R, units.convert(self.t, self.unit, unit), self.times, unit,
+                              self.values)
 
     def __mul__(self, other):
         """self * other: other is applied first. It has to end where this one starts."""
@@ -147,7 +152,8 @@ class Transformation:
             raise ValueError(f"{self} and {other} are for different times: bring them to the same ones with at()")
         return Transformation(other.source, self.target, self.R @ other.R,
                               np.einsum('...ij,...j->...i', self.R, other.t) + self.t,
-                              self.times if self.dynamic else other.times, _unit_of(self.unit, other.unit, f"{self} and {other}"))
+                              self.times if self.dynamic else other.times, _unit_of(self.unit, other.unit, f"{self} and {other}"),
+                              {**other.values, **self.values})
 
     def apply(self, points, each=False):
         """Points of the source in the target.
@@ -191,9 +197,15 @@ class Transformation:
             start = Rotation.from_matrix(self.R[i])
             step = (start.inv() * Rotation.from_matrix(self.R[j])).as_rotvec()
             R[between] = (start * Rotation.from_rotvec(f[:, np.newaxis] * step)).as_matrix()
+        values = {}
+        for name, own in self.values.items():  # linearly, and known where the transformation is
+            values[name] = np.full(len(wanted), np.nan)
+            values[name][exact] = own[k]
+            values[name][between] = own[i] + f * (own[j] - own[i])
         if asked.ndim == 0:
-            return Transformation(self.source, self.target, R[0], t[0], unit=self.unit)
-        return Transformation(self.source, self.target, R, t, asked, self.unit)
+            return Transformation(self.source, self.target, R[0], t[0], unit=self.unit,
+                                  values={name: value[0] for name, value in values.items()})
+        return Transformation(self.source, self.target, R, t, asked, self.unit, values)
 
     def smoothed(self, translation=None, rotation=None):
         """Its samples smoothed with a Gaussian in time (bbo.geometry.smooth_gaussian). translation, rotation: sigma for
@@ -210,7 +222,7 @@ class Transformation:
             R = np.full(self.R.shape, np.nan)
             if np.any(known):
                 R[known] = smooth[known].as_matrix()
-        return Transformation(self.source, self.target, R, t, self.times, self.unit)
+        return Transformation(self.source, self.target, R, t, self.times, self.unit, self.values)
 
 
 class Points:
@@ -422,8 +434,9 @@ class Route:
         if not result.dynamic:
             return result
         if asked.ndim == 0:
-            return Transformation(self.source, self.target, result.R[0], result.t[0], unit=result.unit)
-        return Transformation(self.source, self.target, result.R, result.t, asked, result.unit)
+            return Transformation(self.source, self.target, result.R[0], result.t[0], unit=result.unit,
+                                  values={name: value[0] for name, value in result.values.items()})
+        return Transformation(self.source, self.target, result.R, result.t, asked, result.unit, result.values)
 
     @staticmethod
     def _step(a, b, pieces, wanted, max_gap, advice=''):
@@ -431,7 +444,7 @@ class Route:
             (piece, backwards), = pieces
             return piece.transformation.inv() if backwards else piece.transformation
         R, t = np.full((len(wanted), 3, 3), np.nan), np.full((len(wanted), 3), np.nan)
-        open_, unit, first = np.ones(len(wanted), dtype=bool), None, True
+        open_, unit, first, values = np.ones(len(wanted), dtype=bool), None, True, {}
         by_rank = {}
         for piece, backwards in pieces:
             by_rank.setdefault(piece.rank, []).append((piece, backwards))
@@ -451,5 +464,7 @@ class Route:
                 found = found.inv() if backwards else found
                 unit, first = (found.unit if first else _unit_of(unit, found.unit, f"The pieces of {a} -> {b}")), False
                 R[mask], t[mask] = found.R, found.t
+                for name, value in found.values.items():
+                    values.setdefault(name, np.full(len(wanted), np.nan))[mask] = value
             open_ &= ~taken
-        return Transformation(a, b, R, t, wanted, unit)
+        return Transformation(a, b, R, t, wanted, unit, values)
